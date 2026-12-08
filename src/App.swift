@@ -105,7 +105,11 @@ final class UsageModel: ObservableObject {
         didSet { UserDefaults.standard.set(showResetInBar, forKey: "showResetInBar") }
     }
 
-    /// z. B. "5h 42% ↻14:00 │ W 18% ↻Mo 09:00"
+    @Published var showModelInBar: Bool = UserDefaults.standard.object(forKey: "showModelInBar") as? Bool ?? true {
+        didSet { UserDefaults.standard.set(showModelInBar, forKey: "showModelInBar") }
+    }
+
+    /// z. B. "5h 42% ↻14:00 │ W 18% ↻Mo 09:00 │ Opus 5.5"
     var menuBarTitle: String {
         guard let u = usage else { return error == nil ? "Claude …" : "Claude ⚠︎" }
         func part(_ name: String, _ w: UsageWindow?) -> String {
@@ -114,7 +118,8 @@ final class UsageModel: ObservableObject {
             return t
         }
         let warn = error != nil ? " ⚠︎" : ""
-        return "\(part("5h", u.fiveHour)) │ \(part("W", u.sevenDay))\(warn)"
+        let modelPart = showModelInBar ? tokenStats?.currentModel.map { " │ \($0)" } ?? "" : ""
+        return "\(part("5h", u.fiveHour)) │ \(part("W", u.sevenDay))\(modelPart)\(warn)"
     }
 
     /// Auf volle Minute gerundet (API liefert z. B. 13:59:59.8)
@@ -129,6 +134,17 @@ final class UsageModel: ObservableObject {
         return f.string(from: r).replacingOccurrences(of: ".", with: "")
     }
 
+    /// "gerade eben" / "vor 12 Min" / "vor 3 Std" / "vor 2 T"
+    static func ago(_ d: Date, now: Date) -> String {
+        let s = max(0, Int(now.timeIntervalSince(d)))
+        switch s {
+        case ..<60: return "gerade eben"
+        case ..<3600: return "vor \(s / 60) Min"
+        case ..<86400: return "vor \(s / 3600) Std"
+        default: return "vor \(s / 86400) T"
+        }
+    }
+
     static func pct(_ v: Double?) -> String {
         guard let v else { return "–" }
         return "\(Int(v.rounded()))%"
@@ -137,10 +153,17 @@ final class UsageModel: ObservableObject {
 
 // MARK: - Panel
 
+// Lokaler UI-Zustand des Panels. Bewusst kein @State: Im macOS-27-SDK ist @State
+// ein Makro, dessen Plugin (SwiftUIMacros) nur mit Xcode, nicht mit den
+// Command Line Tools ausgeliefert wird. @StateObject funktioniert in beiden.
+final class PanelState: ObservableObject {
+    @Published var showSettings = false
+    @Published var launchAtLogin = SMAppService.mainApp.status == .enabled
+}
+
 struct UsagePanel: View {
     @ObservedObject var model: UsageModel
-    @State private var showSettings = false
-    @State private var launchAtLogin = SMAppService.mainApp.status == .enabled
+    @StateObject private var ui = PanelState()
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -153,6 +176,20 @@ struct UsagePanel: View {
                 }
                 .buttonStyle(.borderless)
                 .help("Jetzt aktualisieren")
+            }
+
+            if let m = model.tokenStats?.currentModel {
+                HStack(spacing: 4) {
+                    Image(systemName: "cpu")
+                    Text("Modell: \(m)").fontWeight(.medium)
+                    Spacer()
+                    if let d = model.tokenStats?.currentModelDate {
+                        Text("zuletzt \(UsageModel.ago(d, now: model.now))")
+                    }
+                }
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .help("Modell der letzten Claude-Code-Antwort")
             }
 
             if let u = model.usage {
@@ -177,7 +214,7 @@ struct UsagePanel: View {
 
             Divider()
 
-            if showSettings {
+            if ui.showSettings {
                 VStack(alignment: .leading, spacing: 8) {
                     Text("claude.ai sessionKey (nur nötig ohne Claude Code)")
                         .font(.caption).foregroundStyle(.secondary)
@@ -199,14 +236,15 @@ struct UsagePanel: View {
                         .onChange(of: model.refreshSeconds) { _ in model.scheduleFetchTimer() }
                     }
                     Toggle("Reset-Uhrzeit in der Menüleiste", isOn: $model.showResetInBar)
-                    Toggle("Bei Anmeldung starten", isOn: $launchAtLogin)
-                        .onChange(of: launchAtLogin) { on in
+                    Toggle("Modell in der Menüleiste", isOn: $model.showModelInBar)
+                    Toggle("Bei Anmeldung starten", isOn: $ui.launchAtLogin)
+                        .onChange(of: ui.launchAtLogin) { on in
                             do {
                                 if on { try SMAppService.mainApp.register() }
                                 else { try SMAppService.mainApp.unregister() }
                             } catch {
                                 model.error = "Autostart: \(error.localizedDescription)"
-                                launchAtLogin = SMAppService.mainApp.status == .enabled
+                                ui.launchAtLogin = SMAppService.mainApp.status == .enabled
                             }
                         }
                 }
@@ -218,7 +256,7 @@ struct UsagePanel: View {
                         .font(.caption).foregroundStyle(.secondary)
                 }
                 Spacer()
-                Button(showSettings ? "Fertig" : "Einstellungen") { showSettings.toggle() }
+                Button(ui.showSettings ? "Fertig" : "Einstellungen") { ui.showSettings.toggle() }
                     .buttonStyle(.borderless)
                 Button("Beenden") { NSApp.terminate(nil) }
                     .buttonStyle(.borderless)

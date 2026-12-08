@@ -24,6 +24,9 @@ struct TokenSummary {
 struct TokenStats {
     var fiveHour = TokenSummary()
     var week = TokenSummary()
+    /// Modell der neuesten Claude-Code-Antwort (über alle Projekte) – also das gerade genutzte
+    var currentModel: String?
+    var currentModelDate: Date?
 }
 
 // MARK: - Scanner
@@ -44,6 +47,7 @@ actor TokenScanner {
     private var offsets: [String: UInt64] = [:]
     private var entries: [Entry] = []
     private var seen = Set<String>()   // message.id + requestId (Claude Code loggt Antworten teils mehrfach)
+    private var latest: Entry?
 
     private static let keep: TimeInterval = 8 * 86400
     private static let chunkSize = 4 << 20
@@ -62,7 +66,9 @@ actor TokenScanner {
     func stats(fiveHourStart: Date, weekStart: Date) -> TokenStats {
         scan()
         return TokenStats(fiveHour: summarize(since: fiveHourStart),
-                          week: summarize(since: weekStart))
+                          week: summarize(since: weekStart),
+                          currentModel: latest?.model,
+                          currentModelDate: latest?.date)
     }
 
     private func scan() {
@@ -141,7 +147,9 @@ actor TokenScanner {
                                  cacheRead: int("cache_read_input_tokens"),
                                  cacheWrite: int("cache_creation_input_tokens"))
         let project = (obj["cwd"] as? String).map { ($0 as NSString).lastPathComponent } ?? "?"
-        entries.append(Entry(date: date, model: Self.prettyModel(model), project: project, counts: counts))
+        let entry = Entry(date: date, model: Self.prettyModel(model), project: project, counts: counts)
+        entries.append(entry)
+        if latest.map({ date >= $0.date }) ?? true { latest = entry }
     }
 
     private func summarize(since start: Date) -> TokenSummary {
