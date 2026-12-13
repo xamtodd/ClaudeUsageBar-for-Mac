@@ -27,6 +27,18 @@ struct TokenStats {
     /// Modell der neuesten Claude-Code-Antwort (über alle Projekte) – also das gerade genutzte
     var currentModel: String?
     var currentModelDate: Date?
+    /// Kontextgröße der zuletzt aktiven Chats (neueste zuerst)
+    var contexts: [ContextInfo] = []
+}
+
+/// Wie voll der Kontext eines Claude-Code-Chats ist: Input + Cache der letzten Antwort
+/// (= alles, was beim nächsten Turn wieder mitgeschickt wird).
+struct ContextInfo {
+    let session: String
+    let project: String
+    let tokens: Int
+    let date: Date
+    let compacted: Bool   // letzter Eintrag war ein /compact
 }
 
 // MARK: - Scanner
@@ -48,6 +60,7 @@ actor TokenScanner {
     private var entries: [Entry] = []
     private var seen = Set<String>()   // message.id + requestId (Claude Code loggt Antworten teils mehrfach)
     private var latest: Entry?
+    private var sessions: [String: ContextInfo] = [:]
 
     private static let keep: TimeInterval = 8 * 86400
     private static let chunkSize = 4 << 20
@@ -68,7 +81,8 @@ actor TokenScanner {
         return TokenStats(fiveHour: summarize(since: fiveHourStart),
                           week: summarize(since: weekStart),
                           currentModel: latest?.model,
-                          currentModelDate: latest?.date)
+                          currentModelDate: latest?.date,
+                          contexts: sessions.values.sorted { $0.date > $1.date })
     }
 
     private func scan() {
@@ -85,14 +99,16 @@ actor TokenScanner {
                 var offset = offsets[path] ?? 0
                 if size < offset { offset = 0 }          // Datei wurde neu geschrieben
                 guard size > offset else { continue }
-                offsets[path] = read(url, from: offset, cutoff: cutoff)
+                // Subagents haben eigenen Kontext – zählen für Tokens, nicht für den Chat-Kontext
+                offsets[path] = read(url, from: offset, cutoff: cutoff, isSubagent: path.contains("/subagents/"))
             }
         }
         entries.removeAll { $0.date < cutoff }
+        sessions = sessions.filter { $0.value.date >= cutoff }
     }
 
     /// Liest ab `offset` nur vollständige Zeilen und gibt den neuen Offset zurück.
-    private func read(_ url: URL, from offset: UInt64, cutoff: Date) -> UInt64 {
+    private func read(_ url: URL, from offset: UInt64, cutoff: Date, isSubagent: Bool) -> UInt64 {
         guard let fh = try? FileHandle(forReadingFrom: url) else { return offset }
         defer { try? fh.close() }
         try? fh.seek(toOffset: offset)
@@ -105,7 +121,7 @@ actor TokenScanner {
                 buffer.append(chunk)
                 var lineStart = buffer.startIndex
                 while let nl = buffer[lineStart...].firstIndex(of: 0x0A) {
-                    parse(buffer[lineStart..<nl], cutoff: cutoff)
+                    parse(buffer[lineStart..<nl], cutoff: cutoff, isSubagent: isSubagent)
                     pos += UInt64(nl - lineStart + 1)
                     lineStart = buffer.index(after: nl)
                 }
@@ -118,13 +134,15 @@ actor TokenScanner {
     }
 
     private static let usageMarker = Data("\"usage\"".utf8)
+    private static let compactMarker = Data("compact_boundary".utf8)
     private static let iso: ISO8601DateFormatter = {
         let f = ISO8601DateFormatter()
         f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
         return f
     }()
 
-    private func parse(_ line: Data, cutoff: Date) {
+    private func parse(_ line: Data, cutoff: Date, isSubagent: Bool) {
+        if !isSubagent, line.range(of: Self.compactMarker) != nil { parseCompact(line, cutoff: cutoff) }
         // Schneller Vorfilter: die meisten Zeilen (Tool-Ausgaben, User-Nachrichten) haben keine usage
         guard line.range(of: Self.usageMarker) != nil,
               let obj = try? JSONSerialization.jsonObject(with: line) as? [String: Any],
@@ -150,6 +168,28 @@ actor TokenScanner {
         let entry = Entry(date: date, model: Self.prettyModel(model), project: project, counts: counts)
         entries.append(entry)
         if latest.map({ date >= $0.date }) ?? true { latest = entry }
+
+        if !isSubagent, obj["isSidechain"] as? Bool != true, let sid = obj["sessionId"] as? String,
+           sessions[sid].map({ date >= $0.date }) ?? true {
+            sessions[sid] = ContextInfo(session: sid, project: project,
+                                        tokens: counts.input + counts.cacheRead + counts.cacheWrite,
+                                        date: date, compacted: false)
+        }
+    }
+
+    /// Nach /compact (oder Auto-Compact) steht die neue Größe schon vor der nächsten Antwort fest
+    private func parseCompact(_ line: Data, cutoff: Date) {
+        guard let obj = try? JSONSerialization.jsonObject(with: line) as? [String: Any],
+              obj["subtype"] as? String == "compact_boundary",
+              let sid = obj["sessionId"] as? String,
+              let ts = obj["timestamp"] as? String,
+              let date = Self.iso.date(from: ts), date >= cutoff,
+              sessions[sid].map({ date >= $0.date }) ?? true
+        else { return }
+        let meta = obj["compactMetadata"] as? [String: Any]
+        let post = (meta?["postTokens"] as? NSNumber)?.intValue ?? 0
+        let project = (obj["cwd"] as? String).map { ($0 as NSString).lastPathComponent } ?? sessions[sid]?.project ?? "?"
+        sessions[sid] = ContextInfo(session: sid, project: project, tokens: post, date: date, compacted: true)
     }
 
     private func summarize(since start: Date) -> TokenSummary {

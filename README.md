@@ -9,10 +9,10 @@ A lightweight **macOS menu bar app** that shows, live, how much of your **Claude
 The menu bar shows a compact summary:
 
 ```
-5h 42% │ W 18%
+5h 42% │ W 18% │ Opus 5.5 │ Ctx 49%
 ```
 
-That means 42 % of the 5-hour limit and 18 % of the weekly limit are used.
+That means 42 % of the 5-hour limit and 18 % of the weekly limit are used, the last Claude Code reply came from Opus 5.5, and the context of your most recently active Claude Code chat is 49 % full (**Ctx** = context; see *Context meter* below). Model and context can each be hidden in the settings.
 
 ### Extended view: reset time in the menu bar
 
@@ -31,6 +31,7 @@ Clicking it opens a panel with:
 - Separate weekly rows for **Opus** / **Sonnet** if your plan has them
 - **Token breakdown (Claude Code)**: a collapsible section with the tokens used in the current 5-hour window or this week, headline number is input + output (cache reads are cheap and would inflate it), with a breakdown into input, output, cache read and cache write, plus per-model totals and your top projects. Read locally from Claude Code's logs in `~/.claude/projects`; claude.ai chats are not included.
 - Automatic backoff on rate limits (HTTP 429)
+- **Context meter: when to `/compact`**: shows how full the context of your current Claude Code chat is (tokens of the last reply: input + cache read + cache write, subagents excluded), e.g. `Ctx 49%` in the menu bar. Green below 50 %, orange from 50 % (*compact at the next natural break*), red from 75 % (*compact now*, before auto-compact kicks in mid-task). The panel also lists up to two other chats active in the last 12 hours. Updates every 10 s from the local logs and detects `/compact` immediately. Context window is *automatic* (200k, or 1M once a chat exceeds 200k) or can be fixed under **Settings → *Kontextfenster***; the menu bar part can be turned off with ***Kontext in der Menüleiste***.
 - Manual refresh, refresh interval (30 s–5 min, default 2 min), reset time in the menu bar on/off (default: off), launch at login
 
 No Dock icon, no window, just the menu bar. The app's interface is in German.

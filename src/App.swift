@@ -44,6 +44,7 @@ final class UsageModel: ObservableObject {
 
     private var fetchTimer: Timer?
     private var clockTimer: Timer?
+    private var contextTimer: Timer?
 
     /// Wird bei Rate-Limit (429) verdoppelt, bei Erfolg zurückgesetzt
     private var backoffFactor: Double = 1
@@ -54,6 +55,10 @@ final class UsageModel: ObservableObject {
         // Countdown jede 30 s aktualisieren
         clockTimer = Timer.scheduledTimer(withTimeInterval: 30, repeats: true) { [weak self] _ in
             Task { @MainActor in self?.now = Date() }
+        }
+        // Kontext ändert sich mit jeder Antwort – lokale Logs öfter lesen (inkrementell, kostet fast nichts)
+        contextTimer = Timer.scheduledTimer(withTimeInterval: 10, repeats: true) { [weak self] _ in
+            Task { await self?.refreshTokenStats() }
         }
         // Nach Aufwachen sofort neu laden
         NSWorkspace.shared.notificationCenter.addObserver(
@@ -109,7 +114,26 @@ final class UsageModel: ObservableObject {
         didSet { UserDefaults.standard.set(showModelInBar, forKey: "showModelInBar") }
     }
 
-    /// z. B. "5h 42% ↻14:00 │ W 18% ↻Mo 09:00 │ Opus 5.5"
+    @Published var showContextInBar: Bool = UserDefaults.standard.object(forKey: "showContextInBar") as? Bool ?? true {
+        didSet { UserDefaults.standard.set(showContextInBar, forKey: "showContextInBar") }
+    }
+
+    /// 0 = automatisch (200 Tsd, bzw. 1 Mio sobald ein Chat darüber liegt)
+    @Published var contextWindow: Double = UserDefaults.standard.double(forKey: "contextWindow") {
+        didSet { UserDefaults.standard.set(contextWindow, forKey: "contextWindow") }
+    }
+
+    func contextLimit(for tokens: Int) -> Int {
+        if contextWindow > 0 { return Int(contextWindow) }
+        return tokens > 200_000 ? 1_000_000 : 200_000
+    }
+
+    /// Chats mit Aktivität in den letzten 12 Std, neueste zuerst
+    var recentContexts: [ContextInfo] {
+        (tokenStats?.contexts ?? []).filter { now.timeIntervalSince($0.date) < 12 * 3600 }
+    }
+
+    /// z. B. "5h 42% ↻14:00 │ W 18% ↻Mo 09:00 │ Opus 5.5 │ Ctx 44%"
     var menuBarTitle: String {
         guard let u = usage else { return error == nil ? "Claude …" : "Claude ⚠︎" }
         func part(_ name: String, _ w: UsageWindow?) -> String {
@@ -119,7 +143,12 @@ final class UsageModel: ObservableObject {
         }
         let warn = error != nil ? " ⚠︎" : ""
         let modelPart = showModelInBar ? tokenStats?.currentModel.map { " │ \($0)" } ?? "" : ""
-        return "\(part("5h", u.fiveHour)) │ \(part("W", u.sevenDay))\(modelPart)\(warn)"
+        var ctxPart = ""
+        if showContextInBar, let c = recentContexts.first {
+            let p = Double(c.tokens) / Double(contextLimit(for: c.tokens)) * 100
+            ctxPart = " │ Ctx \(Self.pct(p))\(p >= ContextRow.compactNow ? " ⚠︎" : "")"
+        }
+        return "\(part("5h", u.fiveHour)) │ \(part("W", u.sevenDay))\(modelPart)\(ctxPart)\(warn)"
     }
 
     /// Auf volle Minute gerundet (API liefert z. B. 13:59:59.8)
@@ -203,6 +232,16 @@ struct UsagePanel: View {
                 }
             }
 
+            let contexts = Array(model.recentContexts.prefix(3))
+            if !contexts.isEmpty {
+                VStack(alignment: .leading, spacing: 8) {
+                    ForEach(Array(contexts.enumerated()), id: \.element.session) { i, c in
+                        ContextRow(info: c, limit: model.contextLimit(for: c.tokens),
+                                   isCurrent: i == 0, now: model.now)
+                    }
+                }
+            }
+
             TokenSection(stats: model.tokenStats)
 
             if let err = model.error {
@@ -237,6 +276,16 @@ struct UsagePanel: View {
                     }
                     Toggle("Reset-Uhrzeit in der Menüleiste", isOn: $model.showResetInBar)
                     Toggle("Modell in der Menüleiste", isOn: $model.showModelInBar)
+                    Toggle("Kontext in der Menüleiste", isOn: $model.showContextInBar)
+                    HStack {
+                        Text("Kontextfenster")
+                        Picker("", selection: $model.contextWindow) {
+                            Text("Automatisch").tag(0.0)
+                            Text("200 Tsd").tag(200_000.0)
+                            Text("1 Mio").tag(1_000_000.0)
+                        }
+                        .labelsHidden()
+                    }
                     Toggle("Bei Anmeldung starten", isOn: $ui.launchAtLogin)
                         .onChange(of: ui.launchAtLogin) { on in
                             do {
@@ -370,6 +419,65 @@ struct TokenSection: View {
         case 100_000...: return "\(Int((Double(n) / 1000).rounded())) Tsd"
         default: return n.formatted(.number.locale(Locale(identifier: "de_DE")))
         }
+    }
+}
+
+// MARK: - Kontext-Anzeige
+
+/// Wie voll der Kontext eines Chats ist und ob sich /compact lohnt
+struct ContextRow: View {
+    let info: ContextInfo
+    let limit: Int
+    let isCurrent: Bool
+    let now: Date
+
+    /// Ab hier lohnt sich /compact an der nächsten Pause; ab compactNow dringend,
+    /// weil Auto-Compact sonst mitten in der Arbeit zuschlägt und Antworten schlechter werden
+    static let compactSoon = 50.0
+    static let compactNow = 75.0
+
+    private var pct: Double { Double(info.tokens) / Double(max(limit, 1)) * 100 }
+    private var color: Color { pct < Self.compactSoon ? .green : pct < Self.compactNow ? .orange : .red }
+
+    private var hint: String {
+        if info.compacted { return "gerade compactet" }
+        if pct >= Self.compactNow { return "Jetzt /compact empfohlen" }
+        if pct >= Self.compactSoon { return "/compact bei nächster Pause" }
+        return "alles gut"
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack {
+                Text(isCurrent ? "Kontext · \(info.project)" : info.project)
+                    .font(isCurrent ? .subheadline.weight(.medium) : .caption)
+                    .foregroundStyle(isCurrent ? .primary : .secondary)
+                    .lineLimit(1).truncationMode(.middle)
+                Spacer()
+                Text(UsageModel.pct(pct))
+                    .font((isCurrent ? Font.subheadline : .caption).monospacedDigit().weight(.semibold))
+                    .foregroundStyle(color)
+            }
+            GeometryReader { geo in
+                ZStack(alignment: .leading) {
+                    Capsule().fill(Color.primary.opacity(0.12))
+                    Capsule().fill(color.gradient)
+                        .frame(width: max(pct > 0 ? 6 : 0, geo.size.width * min(pct / 100, 1)))
+                }
+            }
+            .frame(height: isCurrent ? 6 : 3)
+            if isCurrent {
+                HStack {
+                    Text("\(TokenSection.fmt(info.tokens)) / \(TokenSection.fmt(limit))").monospacedDigit()
+                    Text("· \(hint)").foregroundStyle(pct >= Self.compactSoon ? color : .secondary)
+                    Spacer()
+                    Text(UsageModel.ago(info.date, now: now))
+                }
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            }
+        }
+        .help("Tokens im Kontext des Claude-Code-Chats (letzte Antwort, ohne Subagents)")
     }
 }
 
